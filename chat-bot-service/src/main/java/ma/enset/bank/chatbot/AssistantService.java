@@ -1,19 +1,22 @@
 package ma.enset.bank.chatbot;
 
-import com.anthropic.client.AnthropicClient;
-import com.anthropic.client.okhttp.AnthropicOkHttpClient;
-import com.anthropic.core.JsonValue;
-import com.anthropic.models.beta.messages.*;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.MessageWindowChatMemory;
+import org.springframework.ai.chat.model.ToolContext;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.definition.ToolDefinition;
+import org.springframework.ai.tool.metadata.ToolMetadata;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Assistant conversationnel : boucle d'appel au modèle de langage, les outils
- * étant ceux publiés par les serveurs MCP des services métier.
+ * Assistant conversationnel : le modèle de langage (API OpenAI) interroge les services
+ * métier au moyen des outils publiés par leurs serveurs MCP.
  */
 @Slf4j
 @Service
@@ -29,114 +32,97 @@ public class AssistantService {
             Si l'utilisateur demande une opération d'écriture (créer, modifier, annuler),
             explique qu'elle doit être faite depuis les écrans de l'application.
             """;
-    private static final int MAX_TOOL_ROUNDS = 8;
 
     private final McpToolRegistry registry;
-    private final String model;
-    private final Map<String, List<BetaMessageParam>> conversations = new ConcurrentHashMap<>();
-    private volatile AnthropicClient client;
+    private final ChatClient chatClient;
+    private final ChatMemory memory;
+    private final String apiKey;
 
-    public AssistantService(McpToolRegistry registry, @Value("${chatbot.model:claude-opus-5-5}") String model) {
+    public AssistantService(McpToolRegistry registry, ChatClient.Builder builder,
+                            @Value("${spring.ai.openai.api-key:}") String apiKey) {
         this.registry = registry;
-        this.model = model;
+        this.apiKey = apiKey;
+        this.memory = MessageWindowChatMemory.builder().maxMessages(20).build();
+        this.chatClient = builder
+                .defaultSystem(SYSTEM_PROMPT)
+                .defaultAdvisors(MessageChatMemoryAdvisor.builder(memory).build())
+                .build();
     }
 
     public record ChatResponse(String conversationId, String answer, List<String> toolsUsed) {
     }
 
     public ChatResponse chat(String conversationId, String userMessage) {
-        String id = conversationId == null || conversationId.isBlank() ? UUID.randomUUID().toString() : conversationId;
-        List<BetaMessageParam> history = conversations.computeIfAbsent(id, k -> new ArrayList<>());
-        List<String> toolsUsed = new ArrayList<>();
-
-        synchronized (history) {
-            history.add(BetaMessageParam.ofUser(userMessage));
-            List<BetaTool> tools = toolDefinitions();
-
-            for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
-                MessageCreateParams.Builder params = MessageCreateParams.builder()
-                        .model(model)
-                        .maxTokens(16000L)
-                        .system(SYSTEM_PROMPT)
-                        .addBeta("server-side-fallback-2026-07-01")
-                        .fallbacksDefault()
-                        .messages(history);
-                tools.forEach(params::addTool);
-
-                BetaMessage response = client().beta().messages().create(params.build());
-                history.add(response.toParam());
-
-                BetaStopReason stop = response.stopReason().orElse(BetaStopReason.END_TURN);
-                if (BetaStopReason.REFUSAL.equals(stop)) {
-                    return new ChatResponse(id, "Je ne peux pas répondre à cette demande.", toolsUsed);
-                }
-                if (!BetaStopReason.TOOL_USE.equals(stop)) {
-                    return new ChatResponse(id, text(response), toolsUsed);
-                }
-
-                List<BetaContentBlockParam> results = new ArrayList<>();
-                for (BetaContentBlock block : response.content()) {
-                    block.toolUse().ifPresent(toolUse -> {
-                        toolsUsed.add(toolUse.name());
-                        results.add(BetaContentBlockParam.ofToolResult(runTool(toolUse)));
-                    });
-                }
-                history.add(BetaMessageParam.ofUserOfContentBlockParams(results));
-            }
-            return new ChatResponse(id, "La demande n'a pas pu aboutir. Merci de la reformuler.", toolsUsed);
+        if (apiKey == null || apiKey.isBlank() || "non-definie".equals(apiKey)) {
+            throw new IllegalStateException("la variable OPENAI_API_KEY n'est pas définie");
         }
+        String id = conversationId == null || conversationId.isBlank() ? UUID.randomUUID().toString() : conversationId;
+        List<String> toolsUsed = Collections.synchronizedList(new ArrayList<>());
+
+        String answer = chatClient.prompt()
+                .user(userMessage)
+                .toolCallbacks(toolCallbacks(toolsUsed))
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, id))
+                .call()
+                .content();
+        return new ChatResponse(id, answer == null ? "" : answer.trim(), toolsUsed);
     }
 
     public void reset(String conversationId) {
-        conversations.remove(conversationId);
+        memory.clear(conversationId);
     }
 
-    @SuppressWarnings("unchecked")
-    private BetaToolResultBlockParam runTool(BetaToolUseBlock toolUse) {
-        BetaToolResultBlockParam.Builder result = BetaToolResultBlockParam.builder().toolUseId(toolUse.id());
-        try {
-            Map<String, Object> args = toolUse._input().convert(Map.class);
-            McpToolRegistry.ToolResult r = registry.call(toolUse.name(), args == null ? Map.of() : args);
-            return result.content(r.content()).isError(r.error()).build();
-        } catch (Exception e) {
-            log.warn("Échec de l'outil {} : {}", toolUse.name(), e.getMessage());
-            return result.content("Erreur : " + e.getMessage()).isError(true).build();
-        }
+    /**
+     * Chaque outil MCP découvert est présenté au modèle comme un outil appelable ;
+     * l'exécution est déléguée au serveur MCP correspondant.
+     */
+    private List<ToolCallback> toolCallbacks(List<String> toolsUsed) {
+        return registry.tools().stream()
+                .map(t -> (ToolCallback) new McpToolCallback(t, toolsUsed))
+                .toList();
     }
 
-    private List<BetaTool> toolDefinitions() {
-        return registry.tools().stream().map(t -> {
-            BetaTool.InputSchema.Properties.Builder props = BetaTool.InputSchema.Properties.builder();
-            var schema = t.tool().inputSchema();
-            if (schema != null && schema.properties() != null) {
-                schema.properties().forEach((k, v) -> props.putAdditionalProperty(k, JsonValue.from(v)));
-            }
-            BetaTool.InputSchema.Builder input = BetaTool.InputSchema.builder().properties(props.build());
-            if (schema != null && schema.required() != null) {
-                input.required(schema.required());
-            }
-            return BetaTool.builder()
-                    .name(t.tool().name())
-                    .description(Objects.requireNonNullElse(t.tool().description(), t.tool().name()))
-                    .inputSchema(input.build())
+    private class McpToolCallback implements ToolCallback {
+        private final McpToolRegistry.DiscoveredTool tool;
+        private final List<String> toolsUsed;
+        private final ToolDefinition definition;
+
+        McpToolCallback(McpToolRegistry.DiscoveredTool tool, List<String> toolsUsed) {
+            this.tool = tool;
+            this.toolsUsed = toolsUsed;
+            this.definition = ToolDefinition.builder()
+                    .name(tool.tool().name())
+                    .description(Objects.requireNonNullElse(tool.tool().description(), tool.tool().name()))
+                    .inputSchema(McpToolRegistry.schemaJson(tool.tool()))
                     .build();
-        }).toList();
-    }
+        }
 
-    private static String text(BetaMessage message) {
-        StringBuilder sb = new StringBuilder();
-        message.content().forEach(b -> b.text().ifPresent(t -> sb.append(t.text())));
-        return sb.toString().trim();
-    }
+        @Override
+        public ToolDefinition getToolDefinition() {
+            return definition;
+        }
 
-    private AnthropicClient client() {
-        if (client == null) {
-            synchronized (this) {
-                if (client == null) {
-                    client = AnthropicOkHttpClient.fromEnv();
-                }
+        @Override
+        public ToolMetadata getToolMetadata() {
+            return ToolMetadata.builder().build();
+        }
+
+        @Override
+        public String call(String toolInput) {
+            toolsUsed.add(definition.name());
+            try {
+                Map<String, Object> args = McpToolRegistry.parseArguments(toolInput);
+                McpToolRegistry.ToolResult r = registry.call(definition.name(), args);
+                return r.error() ? "Erreur : " + r.content() : r.content();
+            } catch (Exception e) {
+                log.warn("Échec de l'outil {} : {}", definition.name(), e.getMessage());
+                return "Erreur : " + e.getMessage();
             }
         }
-        return client;
+
+        @Override
+        public String call(String toolInput, ToolContext context) {
+            return call(toolInput);
+        }
     }
 }

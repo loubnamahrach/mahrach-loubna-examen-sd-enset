@@ -7,6 +7,8 @@ import org.springframework.stereotype.Component;
 
 import java.util.*;
 import java.util.stream.Collectors;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * Découvre les outils exposés par les serveurs MCP (beneficiary-service, transfer-service)
@@ -57,5 +59,33 @@ public class McpToolRegistry {
     }
 
     public record ToolResult(String content, boolean error) {
+    }
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /**
+     * Schéma JSON des paramètres d'un outil, au format attendu par le modèle de langage.
+     */
+    public static String schemaJson(McpSchema.Tool tool) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        McpSchema.JsonSchema input = tool.inputSchema();
+        schema.put("properties", input != null && input.properties() != null ? input.properties() : Map.of());
+        if (input != null && input.required() != null && !input.required().isEmpty()) {
+            schema.put("required", input.required());
+        }
+        try {
+            return MAPPER.writeValueAsString(schema);
+        } catch (Exception e) {
+            return "{\"type\":\"object\",\"properties\":{}}";
+        }
+    }
+
+    public static Map<String, Object> parseArguments(String json) throws Exception {
+        if (json == null || json.isBlank()) {
+            return Map.of();
+        }
+        Map<String, Object> args = MAPPER.readValue(json, new TypeReference<>() {
+        });
+        return args == null ? Map.of() : args;
     }
 }
