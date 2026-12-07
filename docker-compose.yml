@@ -119,7 +119,8 @@ services:
       - DISCOVERY_URL=http://discovery-service:8761/eureka
       - BENEFICIARY_MCP_URL=http://beneficiary-service:8081
       - TRANSFER_MCP_URL=http://transfer-service:8082
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY: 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}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-6-luna}
     ports:
       - "8083:8083"
     depends_on:
